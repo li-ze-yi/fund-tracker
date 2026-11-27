@@ -13,6 +13,22 @@ async function getTotalInvestment(userId) {
 }
 
 /**
+ * 周期收益率（%）= 周期累计收益 / 期初总市值（PRD 口径）
+ * 期初市值缺失（历史脏数据为 0）时兜底期初累计投入成本
+ * @param {number} profit 周期累计收益
+ * @param {*} firstMarketValue 期初（首条记录）总市值
+ * @param {*} firstTotalInvestment 期初（首条记录）累计投入成本
+ * @returns {number} 收益率，保留 2 位小数
+ */
+function calcPeriodReturnRate(profit, firstMarketValue, firstTotalInvestment) {
+  const mv = parseFloat(firstMarketValue) || 0;
+  const cost = parseFloat(firstTotalInvestment) || 0;
+  const baseline = mv > 0 ? mv : cost;
+  if (baseline <= 0) return 0;
+  return Math.round((profit / baseline) * 10000) / 100;
+}
+
+/**
  * 日收益统计
  * 返回格式: [{ date, profit, return_rate }]
  */
@@ -85,11 +101,8 @@ exports.monthly = async (req, res, next) => {
       [rows] = await pool.query(
         `SELECT DATE_FORMAT(date, '%Y-%m') as month,
                 SUM(profit) as profit,
-                CASE 
-                  WHEN CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) > 0 
-                  THEN (SUM(profit) / CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4))) * 100 
-                  ELSE 0 
-                END as monthly_return_rate
+                CAST(SUBSTRING_INDEX(GROUP_CONCAT(market_value ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) as first_market_value,
+                CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) as first_total_investment
          FROM daily_profits
          WHERE user_id = ?
            AND YEAR(date) = ?
@@ -102,11 +115,8 @@ exports.monthly = async (req, res, next) => {
       [rows] = await pool.query(
         `SELECT DATE_FORMAT(date, '%Y-%m') as month,
                 SUM(profit) as profit,
-                CASE 
-                  WHEN CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) > 0 
-                  THEN (SUM(profit) / CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4))) * 100 
-                  ELSE 0 
-                END as monthly_return_rate
+                CAST(SUBSTRING_INDEX(GROUP_CONCAT(market_value ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) as first_market_value,
+                CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) as first_total_investment
          FROM daily_profits
          WHERE user_id = ?
            AND date >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH)
@@ -124,7 +134,7 @@ exports.monthly = async (req, res, next) => {
         return {
           month: row.month,
           profit: Math.round(profit * 100) / 100,
-          return_rate: Math.round(parseFloat(row.monthly_return_rate) * 100) / 100,
+          return_rate: calcPeriodReturnRate(profit, row.first_market_value, row.first_total_investment),
           accumulated_profit: Math.round(accumulatedProfit * 100) / 100
         };
       });
@@ -150,11 +160,8 @@ exports.yearly = async (req, res, next) => {
     const [rows] = await pool.query(
       `SELECT YEAR(date) as year,
               SUM(profit) as profit,
-              CASE 
-                WHEN CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) > 0 
-                THEN (SUM(profit) / CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4))) * 100 
-                ELSE 0 
-              END as yearly_return_rate
+              CAST(SUBSTRING_INDEX(GROUP_CONCAT(market_value ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) as first_market_value,
+              CAST(SUBSTRING_INDEX(GROUP_CONCAT(total_investment ORDER BY date ASC), ',', 1) AS DECIMAL(18,4)) as first_total_investment
        FROM daily_profits
        WHERE user_id = ?
        GROUP BY YEAR(date)
@@ -170,7 +177,7 @@ exports.yearly = async (req, res, next) => {
         return {
           year: row.year.toString(),
           profit: Math.round(profit * 100) / 100,
-          return_rate: Math.round(parseFloat(row.yearly_return_rate) * 100) / 100,
+          return_rate: calcPeriodReturnRate(profit, row.first_market_value, row.first_total_investment),
           accumulated_profit: Math.round(accumulatedProfit * 100) / 100
         };
       });
@@ -265,8 +272,10 @@ exports.fundBreakdown = async (req, res, next) => {
     const result = Array.from(fundMap.values()).map(entry => {
       const profit = Math.round(entry.profit * 100) / 100;
       const totalCost = entry.total_cost;
-      const returnRate = totalCost > 0
-        ? Math.round((profit / totalCost) * 10000) / 100
+      // 与总收益率同口径：分母取昨日市值（今日市值 − 当日收益），成本仅作兜底
+      const baseline = entry.market_value - profit > 0 ? entry.market_value - profit : totalCost;
+      const returnRate = baseline > 0
+        ? Math.round((profit / baseline) * 10000) / 100
         : 0;
       return {
         fund_code: entry.fund_code,
