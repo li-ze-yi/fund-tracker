@@ -47,6 +47,11 @@ if (!process.env.REDIS_URL) {
 
 const app = express();
 
+// 密钥指纹：多副本部署（PM2 3001~3004 / K8s replicas）时必须逐实例比对一致。
+// 只要某个实例持有不同的 JWT_SECRET，就会出现「A 实例签发新 token、B 实例验签失败」的
+// 随机 401——表现为登录成功后立刻被踢回登录页，且重启部分实例后时好时坏。
+const { getSecretFp } = require('./middlewares/auth');
+
 // 请求统计中间件：在路由之前挂载，捕获所有请求的耗时与状态码
 const { metricsMiddleware } = require('./services/requestMetrics');
 app.use(metricsMiddleware);
@@ -106,7 +111,10 @@ app.get('/health', (req, res) => {
 // 全局错误处理
 app.use((err, req, res, next) => {
   logger.error(`全局错误处理: ${err.message}`, err.stack);
-  res.status(err.status || 500).json({ message: err.message || '服务器内部错误' });
+  const status = err.status || 500;
+  // 500 统一脱敏：原始错误信息只入日志，不回传客户端（避免泄露 SQL/路径等内部细节）
+  const message = status < 500 ? err.message : '服务器内部错误';
+  res.status(status).json({ message });
 });
 
 const PORT = process.env.PORT || 3001;
@@ -151,6 +159,7 @@ function handleStartupCheck() {
 
 app.listen(PORT, async () => {
   logger.info(`服务器运行在端口 ${PORT}`);
+  logger.info(`[实例指纹] port=${PORT} pid=${process.pid} secretFp=${getSecretFp()} JWT_EXPIRES_IN=${process.env.JWT_EXPIRES_IN || '(未配置)'}`);
 
   // 全局缓存：启动时加载磁盘缓存与统计，并启动持久化（重启后可找回）
   // 注意：Redis 模式下 globalCache 自动跳过文件持久化，数据以 Redis 为准

@@ -1,11 +1,65 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const User = require('../models/user');
 const pool = require('../config/database');
 const coordinator = require('../services/coordinator');
+const { isTokenRevoked, getRevokedTTL } = require('../services/tokenRevocation');
+const { createLogger } = require('../utils/logger');
+
+const logger = createLogger('Auth');
+
+/**
+ * 401 诊断日志：记录拒绝原因、路径、实例端口与客户端特征。
+ * 登出类问题（用户被莫名踢下线）只能靠这条日志定位原因，热路径不触发（仅 401 时打印）。
+ * 注意：只记录 token 前 12 位用于关联，不落完整凭证。
+ */
+function log401(req, reason, extra = {}) {
+  const ua = String(req.headers['user-agent'] || '').slice(0, 120);
+  // 取头部 + 尾部片段：JWT 头部（alg/typ）几乎相同，只看前 12 位无法区分不同 token，
+  // 尾部来自签名，可用于关联同一 token
+  const tokenPrefix = extra.token
+    ? `${String(extra.token).slice(0, 12)}…${String(extra.token).slice(-8)}`
+    : '-';
+  const hadHeader = Boolean(req.headers.authorization);
+  logger.warn(
+    `[AUTH-401] reason=${reason} method=${req.method} path=${req.originalUrl || req.url}` +
+    ` ip=${req.ip} port=${process.env.PORT || '-'} secretFp=${JWT_SECRET_FP}` +
+    ` hasHeader=${hadHeader} tokenPrefix=${tokenPrefix}` +
+    (extra.detail ? ` detail=${extra.detail}` : '') +
+    ` ua="${ua}"`
+  );
+}
+
+/**
+ * 从 token 中提取签发/过期时间（不校验签名），用于判断过期 token 是何时签发的。
+ * 若 iat 是今天 → 登录签发的 token 立即失效（配置问题）；
+ * 若 iat 是若干天前 → 客户端仍在用旧 token（保存/覆盖问题）。
+ */
+function describeTokenTimes(token) {
+  try {
+    const raw = jwt.decode(token) || {};
+    const parts = [];
+    if (raw.iat) parts.push(`iat=${new Date(raw.iat * 1000).toISOString()}`);
+    if (raw.exp) parts.push(`exp=${new Date(raw.exp * 1000).toISOString()}`);
+    return parts.length ? ` ${parts.join(' ')}` : '';
+  } catch {
+    return '';
+  }
+}
 
 // JWT 密钥校验：未配置时给出清晰报错，避免用 undefined 静默验签
 if (!process.env.JWT_SECRET) {
   throw new Error('[认证中间件] 缺少环境变量 JWT_SECRET，请在 .env 中配置密钥');
+}
+
+// 密钥指纹（SHA-256 前 8 位，不可逆、长度固定）：用于核对多副本各实例的 JWT_SECRET 是否一致。
+// 线上为 nginx + 4 个 PM2 实例（3001~3004）负载均衡且无会话粘滞，只要某个实例持有不同的密钥，
+// 就会出现「A 实例签发、B 实例验签失败」的随机 401（登录成功后立刻被踢回登录页）。
+const JWT_SECRET_FP = crypto.createHash('sha256').update(String(process.env.JWT_SECRET)).digest('hex').slice(0, 8);
+
+/** 当前实例的 JWT 密钥指纹，供启动日志与登录日志输出，便于逐实例比对 */
+function getSecretFp() {
+  return JWT_SECRET_FP;
 }
 
 // 活跃度采集节流：同一实例内每用户每小时最多写库一次，避免高并发下每个请求都产生 UPDATE
@@ -38,6 +92,20 @@ function msUntilMidnight() {
 }
 
 /**
+ * Map 满时淘汰最早插入的 10%（Map 保序，keys() 迭代器按插入序输出）。
+ * 替代原先的整体 clear()：避免缓存瞬间清空后所有用户同时重复写库造成写放大
+ */
+function evictOldest(map) {
+  const evictCount = Math.ceil(map.size * 0.1);
+  let removed = 0;
+  for (const key of map.keys()) {
+    map.delete(key);
+    removed++;
+    if (removed >= evictCount) break;
+  }
+}
+
+/**
  * 记录用户每日活跃（DAU）：同一用户同一天只写一条 user_logins，并保存客户端 IP。
  * 多副本两级去重：
  *   1) 实例内内存 Map（热点路径零 Redis RTT）；
@@ -54,7 +122,7 @@ async function recordDailyActive(userId, ip) {
 
   // 一级：实例内内存去重
   if (dailyRecorded.has(key)) return;
-  if (dailyRecorded.size >= MAX_DAILY_CACHE_SIZE) dailyRecorded.clear();
+  if (dailyRecorded.size >= MAX_DAILY_CACHE_SIZE) evictOldest(dailyRecorded);
   dailyRecorded.set(key, true);
 
   // 二级：跨实例 Redis NX 去重（拿到写入权的副本才继续 INSERT）
@@ -90,7 +158,7 @@ function touchActive(userId, ip) {
   const now = Date.now();
   const last = touchCache.get(userId) || 0;
   if (now - last < ACTIVITY_TOUCH_INTERVAL_MS) return;
-  if (touchCache.size >= MAX_TOUCH_CACHE_SIZE) touchCache.clear();
+  if (touchCache.size >= MAX_TOUCH_CACHE_SIZE) evictOldest(touchCache);
   touchCache.set(userId, now);
   User.touchActive(userId).catch(() => {});
   recordDailyActive(userId, ip); // 记录 DAU（每日去重，含 IP）
@@ -124,34 +192,61 @@ function maybeRenew(decoded, res) {
   }
 }
 
-function authenticate(req, res, next) {
+async function authenticate(req, res, next) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
+    log401(req, 'no_token');
     return res.status(401).json({ message: '未提供认证令牌' });
   }
 
   const token = header.split(' ')[1];
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    // 已撤销（已登出）的 token 立即失效，避免登出后旧 token 继续可用
+    if (await isTokenRevoked(token)) {
+      const ttl = await getRevokedTTL(token);
+      log401(req, 'revoked', { token, detail: `uid=${decoded.id} revokedRemainMs=${ttl ?? 'unknown'}` });
+      return res.status(401).json({ message: '令牌已失效，请重新登录' });
+    }
     req.user = { id: decoded.id, username: decoded.username, role: decoded.role };
+    req.token = token; // 供登出接口撤销原始 token
+    req.tokenExp = decoded.exp;
     touchActive(decoded.id, req.ip); // 记录活跃（节流，含客户端 IP）
     maybeRenew(decoded, res); // 滑动续期
     next();
   } catch (err) {
+    log401(req, 'invalid', {
+      token,
+      detail: `${err.name}:${err.message}${describeTokenTimes(token)}`
+    });
     return res.status(401).json({ message: '令牌无效或已过期' });
   }
 }
 
-function optionalAuth(req, res, next) {
+async function optionalAuth(req, res, next) {
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
     try {
       const token = header.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      // 已撤销的 token 按匿名处理（公开接口不应因登出态报错）
+      if (await isTokenRevoked(token)) {
+        log401(req, 'revoked', { token, detail: `uid=${decoded.id} scope=optional` });
+        return next();
+      }
       req.user = { id: decoded.id, username: decoded.username, role: decoded.role };
+      req.token = token;
+      req.tokenExp = decoded.exp;
       touchActive(decoded.id, req.ip); // 记录活跃（节流，含客户端 IP）
       maybeRenew(decoded, res); // 滑动续期
-    } catch {}
+    } catch (err) {
+      // 匿名接口携带无效 token 不阻断请求，但记录以便排查
+      const bad = header.split(' ')[1];
+      log401(req, 'invalid', {
+        token: bad,
+        detail: `${err.name}:${err.message}${describeTokenTimes(bad)} scope=optional`
+      });
+    }
   }
   next();
 }
@@ -163,4 +258,4 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-module.exports = { authenticate, optionalAuth, requireAdmin, touchActive };
+module.exports = { authenticate, optionalAuth, requireAdmin, touchActive, getSecretFp };
