@@ -495,17 +495,21 @@ class DailyProfitService {
    * @returns {Promise<object>} 与原两路径返回结构完全一致的 result
    */
   async _saveDailyProfitResult({ userId, today, now, calculationResult, confirmedCount, totalCount, pendingCount }) {
-    // ★ 获取基准值并计算收益率
-    const yesterdayRecord = await DailyProfit.findYesterdayByUserId(userId);
-    let baselineValue = calculationResult.totalCost;
-    if (baselineValue <= 0) {
-      baselineValue = yesterdayRecord?.market_value || calculationResult.totalMarketValue;
-    }
+    // ★ 收益率基准 = 昨日总市值（PRD：当日收益率 = 当日收益 / 昨日总市值）
+    //   ① 上一个有记录的交易日市值（周末/节假日/停更日自动跨过，不用日历昨天）
+    //   ② 取不到 → 今日市值 − 当日收益（同口径反推昨日市值）
+    //   ③ 仍无 → 兜底累计投入成本
+    const prevRecord = await DailyProfit.findLatestBeforeDate(userId, today);
+    const prevMarketValue = prevRecord ? (parseFloat(prevRecord.market_value) || 0) : 0;
+    let baselineValue = prevMarketValue > 0
+      ? prevMarketValue
+      : calculationResult.totalMarketValue - calculationResult.totalDailyProfit;
+    if (baselineValue <= 0) baselineValue = calculationResult.totalCost;
 
     const returnRate = baselineValue > 0 ? (calculationResult.totalDailyProfit / baselineValue) * 100 : 0;
 
     // ★ 构建详细信息（仅包含已确认基金）
-    const details = this.buildDetails(calculationResult, confirmedCount, totalCount);
+    const details = this.buildDetails(calculationResult, confirmedCount, totalCount, returnRate);
 
     // ★ 保存到数据库
     await DailyProfit.upsert({
@@ -532,7 +536,7 @@ class DailyProfitService {
     };
 
     logger.info(`✅ 日收益已更新 (仅基于${confirmedCount}只确认基金):`);
-    logger.info(`收益: ¥${calculationResult.totalDailyProfit.toFixed(2)} (${returnRate.toFixed(2)}%)`);
+    logger.info(`收益: ¥${calculationResult.totalDailyProfit.toFixed(2)} (${returnRate.toFixed(2)}%, 基准市值 ¥${baselineValue.toFixed(2)})`);
     logger.info(`待确认: ${pendingCount}只 (确认后将自动加入)`);
 
     return result;
@@ -589,7 +593,7 @@ class DailyProfitService {
     };
   }
 
-  buildDetails(calculationResult, confirmedCount, totalCount) {
+  buildDetails(calculationResult, confirmedCount, totalCount, returnRate) {
     const now = new Date();
 
     return {
@@ -602,9 +606,7 @@ class DailyProfitService {
         total_market_value: calculationResult.totalMarketValue,
         total_cost: calculationResult.totalCost,
         total_daily_profit: calculationResult.totalDailyProfit,
-        total_daily_return_rate: calculationResult.totalCost > 0
-          ? Math.round((calculationResult.totalDailyProfit / calculationResult.totalCost) * 10000) / 10000
-          : 0,
+        total_daily_return_rate: Math.round((returnRate || 0) * 10000) / 10000,
         note: `仅基于${confirmedCount}只已确认基金计算，${totalCount - confirmedCount}只待确认`
       },
       update_time: now.toISOString().slice(0, 19).replace('T', ' '),
