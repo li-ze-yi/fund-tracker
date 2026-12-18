@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { useAuthStore } from '../store/authStore';
+import { useAuthStore, isTokenExpired } from '../store/authStore';
 import { getSessionEpoch, getSessionSignal } from './sessionGuard';
 
 /** 附加到请求配置上的会话标记，非 axios 标准字段 */
@@ -26,6 +26,16 @@ const api = axios.create({
 
 api.interceptors.request.use((config) => {
   const token = getEffectiveToken();
+
+  // 发送前拦截过期凭证：页面长时间不刷新时，store 里的 token 会静默过期（启动时的过期校验只在加载那一刻生效），
+  // 过期凭证发出去必然 401，而 401 分支走的是 window.location.href 整页重载——
+  // 一旦它和正在提交的登录请求撞车，就会表现为「登录成功后立刻回到登录界面」。
+  // 这里直接清会话（由 ProtectedRoute 走路由跳转回登录页，不做整页重载），且不把过期凭证发出去。
+  if (token && isTokenExpired(token)) {
+    useAuthStore.getState().logout();
+    return Promise.reject(new axios.CanceledError('登录已过期，请重新登录'));
+  }
+
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }

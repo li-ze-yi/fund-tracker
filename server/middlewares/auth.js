@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const User = require('../models/user');
 const pool = require('../config/database');
@@ -22,7 +23,8 @@ function log401(req, reason, extra = {}) {
   const hadHeader = Boolean(req.headers.authorization);
   logger.warn(
     `[AUTH-401] reason=${reason} method=${req.method} path=${req.originalUrl || req.url}` +
-    ` ip=${req.ip} port=${process.env.PORT || '-'} hasHeader=${hadHeader} tokenPrefix=${tokenPrefix}` +
+    ` ip=${req.ip} port=${process.env.PORT || '-'} secretFp=${JWT_SECRET_FP}` +
+    ` hasHeader=${hadHeader} tokenPrefix=${tokenPrefix}` +
     (extra.detail ? ` detail=${extra.detail}` : '') +
     ` ua="${ua}"`
   );
@@ -48,6 +50,16 @@ function describeTokenTimes(token) {
 // JWT 密钥校验：未配置时给出清晰报错，避免用 undefined 静默验签
 if (!process.env.JWT_SECRET) {
   throw new Error('[认证中间件] 缺少环境变量 JWT_SECRET，请在 .env 中配置密钥');
+}
+
+// 密钥指纹（SHA-256 前 8 位，不可逆、长度固定）：用于核对多副本各实例的 JWT_SECRET 是否一致。
+// 线上为 nginx + 4 个 PM2 实例（3001~3004）负载均衡且无会话粘滞，只要某个实例持有不同的密钥，
+// 就会出现「A 实例签发、B 实例验签失败」的随机 401（登录成功后立刻被踢回登录页）。
+const JWT_SECRET_FP = crypto.createHash('sha256').update(String(process.env.JWT_SECRET)).digest('hex').slice(0, 8);
+
+/** 当前实例的 JWT 密钥指纹，供启动日志与登录日志输出，便于逐实例比对 */
+function getSecretFp() {
+  return JWT_SECRET_FP;
 }
 
 // 活跃度采集节流：同一实例内每用户每小时最多写库一次，避免高并发下每个请求都产生 UPDATE
@@ -246,4 +258,4 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-module.exports = { authenticate, optionalAuth, requireAdmin, touchActive };
+module.exports = { authenticate, optionalAuth, requireAdmin, touchActive, getSecretFp };

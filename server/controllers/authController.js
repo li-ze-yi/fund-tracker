@@ -2,8 +2,11 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/user');
 const UserSetting = require('../models/userSetting');
-const { touchActive } = require('../middlewares/auth');
+const { touchActive, getSecretFp } = require('../middlewares/auth');
 const { revokeToken } = require('../services/tokenRevocation');
+const { createLogger } = require('../utils/logger');
+
+const logger = createLogger('Auth');
 
 exports.register = async (req, res, next) => {
   try {
@@ -66,6 +69,9 @@ exports.login = async (req, res, next) => {
     const role = user.role || 'user';
     touchActive(user.id, req.ip); // 登录即活跃，记入 DAU 统计（每日去重，含客户端 IP）
     const token = jwt.sign({ id: user.id, username: user.username, role }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
+    // 记录签发实例与密钥指纹：与后续 [AUTH-401] 日志里的 secretFp 对比，
+    // 不一致即说明「签发实例」与「验签实例」的密钥不同（多副本密钥未统一）
+    logger.info(`[登录签发] uid=${user.id} port=${process.env.PORT || '-'} secretFp=${getSecretFp()} expiresIn=${process.env.JWT_EXPIRES_IN || '(未配置)'}`);
     res.json({ token, user: { id: user.id, username: user.username, role, created_at: user.created_at } });
   } catch (err) {
     next(err);
